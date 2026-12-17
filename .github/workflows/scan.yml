@@ -33,7 +33,14 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install yfinance pandas
+        run: pip install yfinance pandas numpy lxml requests html5lib beautifulsoup4
+
+      - name: Check files are in the repo
+        run: |
+          ls -la
+          for f in market_scan.py gate_log.py gate_review.py trade_plan.py tickers.txt; do
+            test -f "$f" || { echo "MISSING FILE: $f (upload it to the repo's top folder)"; exit 1; }
+          done
 
       - name: Run scan (3 attempts, Yahoo sometimes rate-limits)
         run: |
