@@ -1,0 +1,81 @@
+name: Daily market scan
+
+on:
+  schedule:
+    - cron: "0 12 * * 1-5"   # 12:00 UTC Mon-Fri = 14:00 Riga (winter) = 07:00 New York, before the US open
+  workflow_dispatch:          # manual "Run workflow" button
+    inputs:
+      backfill_days:
+        description: "Rebuild this many past sessions into the gate log (0 = none; run once with 120)"
+        default: "0"
+
+permissions:
+  contents: write            # lets the job save gate_log.csv back to the repo
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install yfinance pandas numpy lxml requests html5lib beautifulsoup4
+
+      - name: Check files are in the repo
+        run: |
+          ls -la
+          for f in market_scan.py gate_log.py gate_review.py trade_plan.py tickers.txt; do
+            test -f "$f" || { echo "MISSING FILE: $f (upload it to the repo's top folder)"; exit 1; }
+          done
+
+      - name: Run scan (3 attempts, Yahoo sometimes rate-limits)
+        run: |
+          mkdir -p site
+          for i in 1 2 3; do
+            python market_scan.py --universe file --tickers-file tickers.txt --account 5000 \
+              --chunk 10 --pause 6 --html site/index.html && break
+            echo "Attempt $i failed, waiting 5 minutes"; sleep 300
+          done
+          test -f site/index.html
+
+      - name: Gate review (optional backfill, reuses downloaded data)
+        run: |
+          python gate_review.py --universe file --tickers-file tickers.txt \
+            --chunk 10 --pause 6 --backfill ${{ github.event.inputs.backfill_days || '0' }} \
+            ${{ (github.event.inputs.backfill_days || '0') != '0' && '--rebuild' || '' }} \
+            --out site/gate_review.html || echo "gate review failed (non-fatal)"
+
+      - name: Trade plan (reuses the downloaded data, GO days only)
+        run: |
+          python trade_plan.py --universe file --tickers-file tickers.txt --account 5000 \
+            --chunk 10 --pause 6 --html site/plan.html || echo "trade plan step failed (non-fatal)"
+
+      - name: Save gate log to the repo
+        run: |
+          git config user.name "scan-bot"
+          git config user.email "scan-bot@users.noreply.github.com"
+          git add gate_log.csv || true
+          if git diff --cached --quiet; then echo "no log changes"; else
+            git commit -m "gate log $(date -u +%F)" && git pull --rebase && git push || echo "log push failed (non-fatal)"
+          fi
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: deploy
+        uses: actions/deploy-pages@v4
