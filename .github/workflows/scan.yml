@@ -10,12 +10,12 @@ on:
         default: "0"
 
 permissions:
-  contents: write            # lets the job save gate_log.csv back to the repo
+  contents: write            # lets the job save gate_log.csv and pages/ back to the repo
   pages: write
   id-token: write
 
 concurrency:
-  group: pages
+  group: pages               # shared with swing.yml so deploys never overlap
   cancel-in-progress: false
 
 jobs:
@@ -44,44 +44,39 @@ jobs:
 
       - name: Run scan (3 attempts, Yahoo sometimes rate-limits)
         run: |
-          mkdir -p site
+          mkdir -p pages
           for i in 1 2 3; do
             python market_scan.py --universe file --tickers-file tickers.txt --account 5000 \
-              --chunk 10 --pause 6 --html site/index.html && break
+              --chunk 10 --pause 6 --html pages/index.html && break
             echo "Attempt $i failed, waiting 5 minutes"; sleep 300
           done
-          test -f site/index.html
+          test -f pages/index.html
 
       - name: Gate review (optional backfill, reuses downloaded data)
         run: |
           python gate_review.py --universe file --tickers-file tickers.txt \
             --chunk 10 --pause 6 --backfill ${{ github.event.inputs.backfill_days || '0' }} \
             ${{ (github.event.inputs.backfill_days || '0') != '0' && '--rebuild' || '' }} \
-            --out site/gate_review.html || echo "gate review failed (non-fatal)"
+            --out pages/gate_review.html || echo "gate review failed (non-fatal)"
 
       - name: Trade plan (reuses the downloaded data, GO days only)
         run: |
           python trade_plan.py --universe file --tickers-file tickers.txt --account 5000 \
-            --chunk 10 --pause 6 --html site/plan.html || echo "trade plan step failed (non-fatal)"
+            --chunk 10 --pause 6 --html pages/plan.html || echo "trade plan step failed (non-fatal)"
 
-      - name: Swing ideas (reads the mood scanner's gate row written above)
-        run: |
-          P=""; [ -f positions.csv ] && P="--positions positions.csv"
-          python swing_ideas.py --universe file --tickers-file tickers.txt --chunk 10 --pause 6 \
-            $P --html site/swing.html || echo "swing ideas failed (non-fatal)"
-
-      - name: Save gate log to the repo
+      - name: Save gate log and pages to the repo
         run: |
           git config user.name "scan-bot"
           git config user.email "scan-bot@users.noreply.github.com"
-          git add gate_log.csv || true
-          if git diff --cached --quiet; then echo "no log changes"; else
-            git commit -m "gate log $(date -u +%F)" && git pull --rebase && git push || echo "log push failed (non-fatal)"
+          git add pages || true
+          git add gate_log.csv 2>/dev/null || true
+          if git diff --cached --quiet; then echo "no changes"; else
+            git commit -m "scan $(date -u +%F)" && git pull --rebase && git push || echo "push failed (non-fatal)"
           fi
 
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: pages
       - id: deploy
         uses: actions/deploy-pages@v4
