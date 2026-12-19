@@ -64,6 +64,12 @@ jobs:
           python trade_plan.py --universe file --tickers-file tickers.txt --account 5000 \
             --chunk 10 --pause 6 --html site/plan.html || echo "trade plan step failed (non-fatal)"
 
+      - name: Swing ideas (reads the mood scanner's gate row written above)
+        run: |
+          P=""; [ -f positions.csv ] && P="--positions positions.csv"
+          python swing_ideas.py --universe file --tickers-file tickers.txt --chunk 10 --pause 6 \
+            $P --html site/swing.html || echo "swing ideas failed (non-fatal)"
+
       - name: Save gate log to the repo
         run: |
           git config user.name "scan-bot"
