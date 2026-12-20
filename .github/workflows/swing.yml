@@ -7,8 +7,8 @@ on:
         description: "auto = use the mood scanner's last verdict (recommended); off = ignore the gate (labelled on the page)"
         default: "auto"
   # To run it automatically after the daily scan, remove the leading # on the next two lines:
-  # schedule:
-  #   - cron: "30 14 * * 1-5"   # 14:30 UTC Mon-Fri, after the 12:00 UTC scan has finished
+  schedule:
+    - cron: "30 14 * * 1-5"   # 14:30 UTC Mon-Fri, after the 12:00 UTC scan has finished
 
 permissions:
   contents: write
