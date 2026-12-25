@@ -14,6 +14,10 @@ RULES  Own rules (not the scanner's):
                  volume, holding the 50EMA, then a bullish 4H bar closing above the prior bar's high.
        BREAKOUT  tight 30-bar 4H base under highs on drying volume, then a 4H close above the base high
                  on volume >= 1.3x average.
+       RECLAIM   a 4H support level (30-bar low, touched >= 2 times) is swept by 0.2-1.0 ATR (stops taken),
+                 then a 4H close back above it within 3 bars; trigger = break of the reclaim bar's high,
+                 stop = under the sweep low with a 0.2 ATR buffer. A sweep that has not (yet) reclaimed is
+                 listed as SWEPT (watch only, never actionable). Deeper than 1 ATR = a real breakdown, dropped.
        1H is used for timing: a READY idea whose latest 1H close is already above the trigger becomes
        TRIGGERED (1H); a 1H higher-low + close above the 1H 20EMA adds to the grade.
 SELF-CHECK  Each setup type is replayed on the scanned stocks' own 1-year 4H history (entry at the signal
@@ -40,7 +44,7 @@ import yfinance as yf
 HERE = os.path.dirname(os.path.abspath(__file__))
 PYDROID_ARGS = []          # e.g. ["--universe", "file", "--tickers-file", "/storage/emulated/0/Download/tickers.txt"]
 GATE_OPEN = {"GO", "SELECTIVE", "CAUTIOUS"}
-KINDS = ["PULLBACK", "BREAKOUT"]
+KINDS = ["PULLBACK", "BREAKOUT", "RECLAIM"]
 HORIZON, RR = 20, 2.0      # replay: 20 four-hour bars (~10 sessions), 2R target
 
 
@@ -151,6 +155,50 @@ def align(idx4, dctx, wctx):
     return dd.fillna(False).astype(bool), ww.fillna(False).astype(bool)
 
 
+def reclaim_signals(h4, a4, trend_ok, a):
+    """Sweep-and-reclaim of a 4H support. Walks the bars once (no look-ahead: every value on bar t only
+    uses bars <= t). Returns arrays: ready, trig, swept, stop, level, sup, depth (ATRs below support)."""
+    o, h, l, c = (h4[k].values.astype(float) for k in ("Open", "High", "Low", "Close"))
+    n, W = len(c), a.sup_bars
+    ad = a4.values
+    sup = pd.Series(l).shift(1).rolling(W).min().values            # prior W-bar low, excluding bar t
+    touches = np.zeros(n)
+    if n > W:                                                       # bars within 0.5 ATR of the support
+        lv = np.concatenate([[np.nan], l[:-1]])
+        win = np.lib.stride_tricks.sliding_window_view(lv, W)       # win[j] = l[j-1 .. j+W-2]
+        touches[W - 1:] = (win <= (sup + .5 * ad)[W - 1:, None]).sum(axis=1)
+    ok = (touches >= 2) & trend_ok
+    ready, trig, swept = (np.zeros(n, bool) for _ in range(3))
+    stop, level, supo, depth = (np.full(n, np.nan) for _ in range(4))
+    cand = None                                                    # [support, flush bar, lowest low, reclaim bar, level, triggered]
+    for t in range(n):
+        if np.isnan(sup[t]) or np.isnan(ad[t]): continue
+        if ok[t] and l[t] < sup[t] - a.sweep_min * ad[t] and l[t] >= sup[t] - a.sweep_max * ad[t]:
+            cand = [sup[t], t, l[t], None, None, False]            # a (new) sweep: stops below support were taken
+        elif cand is not None:
+            cand[2] = min(cand[2], l[t])
+        if cand is None: continue
+        S, f, low, r, lvl, done = cand
+        if low < S - a.sweep_max * ad[f] or t - f > 6:             # deeper than the limit = real breakdown / stale
+            cand = None; continue
+        if r is None:
+            if t - f > 2: cand = None; continue                    # no reclaim within 3 bars
+            if c[t] > S:
+                cand[3], cand[4] = t, h[t]; r, lvl = t, h[t]
+                ready[t] = True
+            else:
+                swept[t] = True
+        else:
+            if c[t] <= S: cand = None; continue                    # lost the level again: idea is dead
+            if not done and t - r <= 3:
+                if c[t] > lvl and c[t] > o[t]: trig[t] = True; cand[5] = True
+                else: ready[t] = True
+            else: continue
+        stop[t] = low - .2 * ad[t]; level[t] = lvl if lvl is not None else S; supo[t] = S
+        depth[t] = (S - low) / ad[t]
+    return dict(ready=ready, trig=trig, swept=swept, stop=stop, level=level, sup=supo, depth=depth)
+
+
 def setups_4h(h4, a):
     o, h, l, c, v = h4.Open, h4.High, h4.Low, h4.Close, h4.Volume
     a4, e20, e50, r4 = atr(h4), ema(c, 20), ema(c, 50), rsi(c)
@@ -171,8 +219,13 @@ def setups_4h(h4, a):
     volx = v >= 1.3 * v.rolling(20).mean()
     bo_trig = base_ok.shift(1, fill_value=False) & (c > base_hi.shift(1)) & (c > o) & volx
     bo_ready = base_ok & (c >= base_hi - 1.2 * a4) & ~bo_trig
+    rc = reclaim_signals(h4, a4, (e50 > e50.shift(10)).fillna(False).values, a)
+    ix = h4.index
     return pd.DataFrame(dict(
-        a4=a4, e20=e20, e50=e50, r4=r4, hi30=hi30, volx=volx,
+        a4=a4, e20=e20, e50=e50, r4=r4, hi30=hi30, volx=volx, volavg=v >= v.rolling(20).mean(),
+        rc_trig=pd.Series(rc["trig"], ix), rc_ready=pd.Series(rc["ready"], ix), rc_swept=pd.Series(rc["swept"], ix),
+        rc_stop=pd.Series(rc["stop"], ix), rc_level=pd.Series(rc["level"], ix),
+        rc_sup=pd.Series(rc["sup"], ix), rc_depth=pd.Series(rc["depth"], ix),
         pb_trig=pb_trig, pb_ready=pb_ready, bo_trig=bo_trig, bo_ready=bo_ready,
         pb_stop=l.rolling(6).min() - .25 * a4, bo_stop=l.rolling(10).min() - .25 * a4,
         pb_level=h.rolling(2).max(), bo_level=base_hi, prev_high=h.shift(1),
@@ -211,7 +264,8 @@ def calibrate_one(h4, S, ctx_ok):
     """Returns {kind: R array of signal episodes, 'BASE': R array of baseline bars}."""
     h, l, c = h4.High.values, h4.Low.values, h4.Close.values
     a4 = S.a4.values; res = {}
-    for kind, trig, stop in (("PULLBACK", S.pb_trig, S.pb_stop), ("BREAKOUT", S.bo_trig, S.bo_stop)):
+    for kind, trig, stop in (("PULLBACK", S.pb_trig, S.pb_stop), ("BREAKOUT", S.bo_trig, S.bo_stop),
+                             ("RECLAIM", S.rc_trig, S.rc_stop)):
         stp = stop.values; risk = c - stp
         R = simulate(h, l, c, c, stp)
         m = (trig.values & ctx_ok & (risk >= .6 * a4) & (risk <= 3.5 * a4) & ~np.isnan(R))
@@ -246,17 +300,27 @@ def build_ideas(sym, h1, h4, dctx, wctx, calib, gate_open, a):
     last = S.iloc[-1]; a4 = float(last.a4); px4 = float(h4.Close.iloc[-1]); px1 = float(h1.Close.iloc[-1])
     ideas, rejected = [], 0
     for kind, tk, rd, stp, lvl in (("PULLBACK", "pb_trig", "pb_ready", "pb_stop", "pb_level"),
-                                   ("BREAKOUT", "bo_trig", "bo_ready", "bo_stop", "bo_level")):
+                                   ("BREAKOUT", "bo_trig", "bo_ready", "bo_stop", "bo_level"),
+                                   ("RECLAIM", "rc_trig", "rc_ready", "rc_stop", "rc_level")):
         trig, ready = bool(last[tk]), bool(last[rd])
-        if not (trig or ready): continue
+        swept = kind == "RECLAIM" and bool(last.rc_swept)
+        if not (trig or ready or swept): continue
         if not ctx: rejected += 1; continue
-        stop = float(last[stp]); level = float(last[lvl]) + .01
-        entry = px4 if trig else level
-        risk = entry - stop
-        if not (.6 * a4 <= risk <= 3.5 * a4): rejected += 1; continue
-        room = (float(last.hi30) - entry) / risk if kind == "PULLBACK" and last.hi30 > entry else 99.0
-        if kind == "PULLBACK" and room < 1.2: rejected += 1; continue
-        if trig: state = "TRIGGERED (4H)" if px4 - float(last.prev_high) <= .8 * a4 else "EXTENDED - wait for retest"
+        stop = float(last[stp])
+        if swept:                                    # watch only: level to win back is the support itself
+            level = float(last.rc_sup); entry = level; risk = entry - stop; room = 99.0
+            state = "SWEPT - wait for a 4H close back above support"
+        else:
+            level = float(last[lvl]) + .01
+            entry = px4 if trig else level
+            risk = entry - stop
+            if not (.6 * a4 <= risk <= 3.5 * a4): rejected += 1; continue
+            room = (float(last.hi30) - entry) / risk if kind != "BREAKOUT" and last.hi30 > entry else 99.0
+            if kind != "BREAKOUT" and room < 1.2: rejected += 1; continue
+        if swept: pass
+        elif trig:
+            ref = level if kind == "RECLAIM" else float(last.prev_high)
+            state = "TRIGGERED (4H)" if px4 - ref <= .8 * a4 else "EXTENDED - wait for retest"
         elif px1 > level and px1 <= level + .8 * a4: state = "TRIGGERED (1H)"; entry = px1; risk = entry - stop
         else: state = "READY"
         h1c = one_h_confirm(h1)
@@ -264,9 +328,13 @@ def build_ideas(sym, h1, h4, dctx, wctx, calib, gate_open, a):
                ("4H RSI 45-68", 45 <= float(last.r4) <= 68), ("room >= 2.5R", room >= 2.5),
                ("daily close above daily 20EMA", bool(dctx.close_above.iloc[-1]) if "close_above" in dctx else True)]
         if kind == "BREAKOUT": pts[1] = ("breakout volume >= 1.3x" if trig else "base dry-up", bool(last.volx) if trig else bool(last.voldry))
+        if kind == "RECLAIM":
+            pts[1] = ("reclaim volume >= 20-bar average", bool(last.volavg))
+            pts[2] = (f"shallow sweep ({float(last.rc_depth):.1f} ATR, <= 0.6)", bool(float(last.rc_depth) <= .6))
         score = sum(p[1] for p in pts); grade = "A" if score >= 4 else "B" if score == 3 else "C"
         st = calib.get(kind, {})
         reasons = []
+        if swept: reasons.append("not reclaimed yet: price is still under support")
         if not gate_open: reasons.append("gate closed")
         if not st.get("valid"): reasons.append("setup not validated on history")
         if gate_open and a.cautious and grade != "A": reasons.append("CAUTIOUS gate: grade A only")
@@ -344,6 +412,14 @@ def idea_card(x):
             f"(baseline {st['base']:+.2f}R)" if st else "History: none")
     why = f'<div class="why">Not actionable: {esc("; ".join(x["reasons"]))}</div>' if x["reasons"] else ""
     room = "open air" if x["room"] >= 99 else f'{x["room"]:.1f}R to prior high'
+    if x["state"].startswith("SWEPT"):            # nothing to buy yet: show only the level to win back and the sweep low
+        return (f'<div class="card dim" style="--c:var(--warn)"><div class="hd"><span class="tk">{esc(x["ticker"])}</span>'
+                f'<span class="pill">{x["kind"]}</span><span class="pill">SWEPT</span></div>'
+                f'<div class="g"><div class="e"><small>Support to win back (4H close)</small><b>{x["level"]:.2f}</b></div>'
+                f'<div class="s"><small>Sweep low - buffer</small><b>{x["stop"]:.2f}</b></div>'
+                f'<div><small>Last 4H close</small><b>{x["px4"]:.2f}</b></div></div>'
+                f'<div class="why">Not actionable: price is still under support. If a 4H bar closes back above it, '
+                f'this becomes a READY idea (buy-stop above that bar\'s high).</div></div>')
     return (f'<div class="card {"" if x["actionable"] else "dim"}" style="--c:{col}"><div class="hd"><span class="tk">{esc(x["ticker"])}</span>'
             f'<span class="pill">{x["kind"]}</span><span class="pill">{esc(x["state"])}</span><span class="pill g">grade {x["grade"]}</span></div>'
             f'<div class="g"><div class="e"><small>Entry / trigger</small><b>{x["level"]:.2f}</b></div>'
@@ -383,7 +459,9 @@ def render_html(gate, ideas, mgmt, calib, asof, rej, scanned):
     rules = ("<li>Entry only on the trigger (buy-stop above it) and never above the 'do not chase' level.</li>"
              "<li>Stop under the structure shown. If it breaks, the idea is wrong: exit.</li>"
              "<li>T1 1.5R: consider a partial and a stop at breakeven. T2 3R: trail the rest under the 4H 20EMA or the latest 4H higher low.</li>"
-             "<li>Exit warnings: a 4H close below the 50EMA, a daily close below the 20EMA, or a failed breakout back into its base.</li>")
+             "<li>Exit warnings: a 4H close below the 50EMA, a daily close below the 20EMA, a failed breakout back into its base, "
+             "or (RECLAIM) a 4H close back under the support that was reclaimed.</li>"
+             "<li>SWEPT cards are never actionable: they only tell you a support was undercut. Wait for the close back above it.</li>")
     return (f'<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<meta name="theme-color" content="#0b0f14"><title>Swing Ideas</title><style>{CSS}</style></head><body>'
             f'<div class="top"><span>Swing ideas &middot; data to {asof}</span><span>generated {dt.datetime.now():%Y-%m-%d %H:%M}</span></div>'
@@ -440,6 +518,9 @@ def parse():
     ap.add_argument("--max-ext", type=float, default=3.0, help="[ASSUMPTION] max daily ATRs above the 20EMA")
     ap.add_argument("--max-rsi-d", type=float, default=78.0, help="[ASSUMPTION] max daily RSI")
     ap.add_argument("--base-atr", type=float, default=5.0, help="[ASSUMPTION] max base range in 4H ATRs")
+    ap.add_argument("--sup-bars", type=int, default=30, help="[ASSUMPTION] RECLAIM: 4H bars defining the support (prior low)")
+    ap.add_argument("--sweep-min", type=float, default=0.2, help="[ASSUMPTION] RECLAIM: min sweep below support, in 4H ATRs")
+    ap.add_argument("--sweep-max", type=float, default=1.0, help="[ASSUMPTION] RECLAIM: deeper than this = real breakdown")
     ap.add_argument("--top", type=int, default=12)
     ap.add_argument("--html", default="auto"); ap.add_argument("--chunk", type=int, default=20)
     ap.add_argument("--pause", type=float, default=3.0)
@@ -463,7 +544,7 @@ def main():
     gate = read_gate(a, daily["QQQ"].index[-1]); a.cautious = gate["verdict"] == "CAUTIOUS"
     print(f"Gate: {gate['verdict']} ({gate['note']})")
 
-    frames, pool = {}, {"PULLBACK": [], "BREAKOUT": [], "BASE": []}
+    frames, pool = {}, {"PULLBACK": [], "BREAKOUT": [], "RECLAIM": [], "BASE": []}
     for t in need:
         if t not in hourly or t not in daily: continue
         h1 = hourly[t]; h4 = make_4h(h1); d = daily[t]
