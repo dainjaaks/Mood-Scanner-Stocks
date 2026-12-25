@@ -27,6 +27,10 @@ SELF-CHECK  Each setup type is replayed on the scanned stocks' own 1-year 4H his
 MANAGE Optional --positions positions.csv (ticker,entry,stop[,date]): per-position instruction
        (hold / raise stop / partial / exit) from the 4H and daily charts.
 
+PAGE   The HTML report is tap-to-expand: every section header opens/closes; each idea card opens into a chart
+       (last 60 4H bars + levels), step-by-step plan, context checks, grade points and numbers; the gate banner shows
+       its source; "Rejected setups" lists what was removed and why; the self-check explains each verdict.
+
 Run after the close or pre-market (the script drops a still-forming 1H/4H/daily bar).
   python swing_ideas.py --universe file --tickers-file tickers.txt
   python swing_ideas.py --gate off            (ignore the gate, clearly labelled)
@@ -284,7 +288,7 @@ def summarise(pool, min_n):
         n = len(r); avg = float(r.mean()) if n else 0.0
         out[k] = dict(n=n, avg=avg, hit=float((r >= RR - 1e-9).mean() * 100) if n else 0.0,
                       loss=float((r <= -1 + 1e-9).mean() * 100) if n else 0.0, base=bavg, base_n=len(base),
-                      valid=bool(n >= min_n and avg > 0 and avg > bavg))
+                      min_n=min_n, valid=bool(n >= min_n and avg > 0 and avg > bavg))
     return out
 
 
@@ -298,14 +302,28 @@ def build_ideas(sym, h1, h4, dctx, wctx, calib, gate_open, a):
     S = setups_4h(h4, a); dd, ww = align(h4.index, dctx, wctx)
     ctx = bool(dd.ok.iloc[-1] and ww.ok.iloc[-1])
     last = S.iloc[-1]; a4 = float(last.a4); px4 = float(h4.Close.iloc[-1]); px1 = float(h1.Close.iloc[-1])
-    ideas, rejected = [], 0
+    ideas, rejected = [], []                         # rejected: list of (ticker, kind, why)
+    dl, wl = dd.iloc[-1], ww.iloc[-1]
+    ctx_checks = [(f"Daily trend: close > 50SMA, 20EMA > 50EMA and rising", bool(dl.up)),
+                  (f"Daily not extended (< {a.max_ext:g} ATR above the 20EMA)", bool(dl.notext)),
+                  (f"Daily RSI < {a.max_rsi_d:g}", bool(dl.rsi_ok)),
+                  ("63-day return beats QQQ", bool(dl.rs)),
+                  ("Weekly close above a rising 10-week EMA", bool(wl.ok))]
+    nb = 60; tail = h4.iloc[-nb:]
+    bars = dict(o=[round(float(x), 2) for x in tail.Open], h=[round(float(x), 2) for x in tail.High],
+                l=[round(float(x), 2) for x in tail.Low], c=[round(float(x), 2) for x in tail.Close],
+                e20=[round(float(x), 2) for x in S.e20.iloc[-nb:]], e50=[round(float(x), 2) for x in S.e50.iloc[-nb:]])
+    snap = [("Last 4H close", f"{px4:.2f}"), ("Last 1H close", f"{px1:.2f}"), ("4H ATR(14)", f"{a4:.2f}"),
+            ("4H 20EMA / 50EMA", f"{float(last.e20):.2f} / {float(last.e50):.2f}"), ("4H RSI(14)", f"{float(last.r4):.0f}")]
     for kind, tk, rd, stp, lvl in (("PULLBACK", "pb_trig", "pb_ready", "pb_stop", "pb_level"),
                                    ("BREAKOUT", "bo_trig", "bo_ready", "bo_stop", "bo_level"),
                                    ("RECLAIM", "rc_trig", "rc_ready", "rc_stop", "rc_level")):
         trig, ready = bool(last[tk]), bool(last[rd])
         swept = kind == "RECLAIM" and bool(last.rc_swept)
         if not (trig or ready or swept): continue
-        if not ctx: rejected += 1; continue
+        if not ctx:
+            failed = [t for t, ok in ctx_checks if not ok]
+            rejected.append((sym, kind, "context failed: " + "; ".join(failed))); continue
         stop = float(last[stp])
         if swept:                                    # watch only: level to win back is the support itself
             level = float(last.rc_sup); entry = level; risk = entry - stop; room = 99.0
@@ -314,9 +332,11 @@ def build_ideas(sym, h1, h4, dctx, wctx, calib, gate_open, a):
             level = float(last[lvl]) + .01
             entry = px4 if trig else level
             risk = entry - stop
-            if not (.6 * a4 <= risk <= 3.5 * a4): rejected += 1; continue
+            if not (.6 * a4 <= risk <= 3.5 * a4):
+                rejected.append((sym, kind, f"risk {risk / a4:.2f} ATR is outside the 0.6-3.5 ATR window")); continue
             room = (float(last.hi30) - entry) / risk if kind != "BREAKOUT" and last.hi30 > entry else 99.0
-            if kind != "BREAKOUT" and room < 1.2: rejected += 1; continue
+            if kind != "BREAKOUT" and room < 1.2:
+                rejected.append((sym, kind, f"only {room:.1f}R of room to the prior high (needs 1.2R)")); continue
         if swept: pass
         elif trig:
             ref = level if kind == "RECLAIM" else float(last.prev_high)
@@ -339,10 +359,32 @@ def build_ideas(sym, h1, h4, dctx, wctx, calib, gate_open, a):
         if not st.get("valid"): reasons.append("setup not validated on history")
         if gate_open and a.cautious and grade != "A": reasons.append("CAUTIOUS gate: grade A only")
         actionable = not reasons and state.startswith(("TRIGGERED", "READY"))
+        e20v = float(last.e20)
+        facts = [("Risk per share", f"{risk:.2f}  ({risk / a4:.1f} ATR, {risk / entry * 100:.1f}% of entry)"),
+                 ("Room to prior 30-bar high", "open air" if room >= 99 else f"{room:.1f}R")]
+        if kind == "RECLAIM":
+            facts += [("Support", f"{float(last.rc_sup):.2f}" if not np.isnan(last.rc_sup) else "n/a"),
+                      ("Sweep depth", f"{float(last.rc_depth):.2f} ATR below support")]
+        if kind == "BREAKOUT": facts.append(("Base high to clear", f"{float(last.bo_level):.2f}"))
+        gain1, gain2 = 1.5 * risk, 3 * risk
+        if swept:
+            steps = [f"Do nothing yet. Price is under the support at {level:.2f}.",
+                     f"If a 4H bar closes back above {level:.2f}, this becomes a READY idea within 3 bars of the sweep.",
+                     "If no reclaim comes within 3 bars, or the sweep low breaks by more than 1 ATR, forget it."]
+        else:
+            if state.startswith("EXTENDED"): steps = [f"Price already ran more than 0.8 ATR past the trigger. Do not chase.",
+                                                      f"Wait for a pullback toward {level:.2f} and a fresh 4H bar that holds it."]
+            elif state.startswith("TRIGGERED"): steps = [f"Triggered. Entry zone is the trigger {level:.2f} up to the chase limit {level + .8 * a4:.2f}; above that, skip it."]
+            else: steps = [f"Buy-stop at {level:.2f} (a break of this level triggers the idea). Skip it if price opens above {level + .8 * a4:.2f}."]
+            steps += [f"Initial stop {stop:.2f}. If it trades there the idea is wrong: exit.",
+                      f"T1 {entry + gain1:.2f} (1.5R): consider a partial and a stop at breakeven.",
+                      f"T2 {entry + gain2:.2f} (3R): take more or trail the rest under the 4H 20EMA (now {e20v:.2f}) or the latest 4H higher low."]
         ideas.append(dict(ticker=sym, kind=kind, state=state, grade=grade, actionable=actionable, reasons=reasons,
                           level=level, entry=entry, stop=stop, risk=risk, t1=entry + 1.5 * risk, t2=entry + 3 * risk,
                           chase=level + .8 * a4, room=room, px4=px4, px1=px1, a4=a4,
-                          evidence=[("+ " if ok else "- ") + t for t, ok in pts], stats=st))
+                          evidence=[("+ " if ok else "- ") + t for t, ok in pts], stats=st,
+                          facts=facts, steps=steps, ctx_checks=ctx_checks, snap=snap, bars=bars,
+                          sup=(float(last.rc_sup) if kind == "RECLAIM" and not np.isnan(last.rc_sup) else None)))
     return ideas, rejected
 
 
@@ -366,8 +408,15 @@ def manage(pos, h1, h4, d):
     elif R >= 1.5: act = f"Partial optional; raise stop to at least {max(trail, entry):.2f}"
     elif R >= 1: act = f"Consider a partial; stop to breakeven {entry:.2f}"
     else: act = f"HOLD; stop stays {stop:.2f}"
+    nb = 60; tail = h4.iloc[-nb:]; r2 = lambda s: [round(float(x), 2) for x in s]
+    bars = dict(o=r2(tail.Open), h=r2(tail.High), l=r2(tail.Low), c=r2(tail.Close),
+                e20=r2(ema(h4.Close, 20).iloc[-nb:]), e50=r2(ema(h4.Close, 50).iloc[-nb:]))
+    facts = [("Open risk per share", f"{risk:.2f} ({risk / a4:.1f} ATR)" if risk > 0 else "stop is not below entry"),
+             ("Distance to stop", f"{(px - stop) / a4:.1f} ATR ({(px / stop - 1) * 100:.1f}%)"),
+             ("4H 20EMA / 50EMA", f"{e20:.2f} / {e50:.2f}"), ("4H ATR(14)", f"{a4:.2f}"),
+             ("Trail idea", f"{trail:.2f}")]
     return dict(ticker=pos["ticker"], entry=entry, stop=stop, px=px, R=R, trail=trail, action=act, notes=notes,
-                t1=entry + 1.5 * risk, t2=entry + 3 * risk)
+                t1=entry + 1.5 * risk, t2=entry + 3 * risk, bars=bars, facts=facts)
 
 
 # ------------------------------------------------------------------ gate
@@ -389,92 +438,227 @@ CSS = """
 :root{--bg:#0b0f14;--card:#141b24;--line:#223041;--tx:#e6edf3;--mut:#8b9bb0;--ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;--acc:#38bdf8}
 *{box-sizing:border-box}body{margin:0 auto;background:var(--bg);color:var(--tx);font:15px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:14px 14px 40px;max-width:680px}
 .top{display:flex;justify-content:space-between;color:var(--mut);font-size:12px;margin-bottom:10px}
-h2{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);margin:24px 2px 10px}
-.banner{border-radius:16px;padding:16px 18px;border:1px solid var(--c);background:linear-gradient(135deg,color-mix(in srgb,var(--c) 22%,var(--card)),var(--card))}
-.banner b{display:block;font-size:26px;color:var(--c)}.banner span{opacity:.85;font-size:14px}
+h2{font-size:13px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);margin:0}
+h4{font-size:11px;letter-spacing:.08em;text-transform:uppercase;color:var(--mut);margin:14px 0 6px}
+details>summary{list-style:none;cursor:pointer;-webkit-tap-highlight-color:transparent}details>summary::-webkit-details-marker{display:none}
+.chev{flex:none;width:8px;height:8px;border-right:2px solid var(--mut);border-bottom:2px solid var(--mut);transform:rotate(-45deg);transition:transform .15s;margin:0 4px}
+details[open]>summary .chev{transform:rotate(45deg)}
+.sec{margin-top:18px}.sec>summary{display:flex;align-items:center;gap:8px;padding:10px 2px;border-bottom:1px solid var(--line)}
+.sec>summary h2{flex:1}.sec-body{padding-top:12px}
+.cnt{font-size:11px;font-weight:700;color:var(--tx);background:#1e293b;border-radius:99px;padding:1px 8px}
+.tools{display:flex;gap:8px;margin:2px 0 0}.tools button{background:#1e293b;color:var(--tx);border:1px solid var(--line);border-radius:99px;padding:5px 12px;font-size:12px}
+.banner{border-radius:16px;padding:0;border:1px solid var(--c);background:linear-gradient(135deg,color-mix(in srgb,var(--c) 22%,var(--card)),var(--card))}
+.banner>summary{display:flex;align-items:center;gap:8px;padding:16px 18px}.banner .bt{flex:1}
+.banner .bt b{display:block;font-size:26px;color:var(--c);font-weight:700}.banner span.s2{opacity:.85;font-size:14px}.banner .more{padding:0 18px 16px;border:0;margin:0}
 .card{background:var(--card);border:1px solid var(--line);border-left:4px solid var(--c);border-radius:14px;padding:12px;margin-bottom:12px}
-.card.dim{opacity:.62}.hd{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.tk{font-size:22px;font-weight:800}
+.card.dim{opacity:.7}.hd{display:flex;align-items:center;gap:6px;flex-wrap:wrap}.tk{font-size:22px;font-weight:800}
 .pill{font-size:11px;font-weight:700;padding:2px 8px;border-radius:99px;background:#1e293b;color:var(--c)}.pill.g{color:var(--tx)}
 .g{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin:10px 0}.g div{background:#0f151d;border-radius:8px;padding:6px 8px}
 .g small{display:block;color:var(--mut);font-size:10px;text-transform:uppercase}.g b{font-size:16px}
 .e b{color:var(--acc)}.s b{color:var(--bad)}.t b{color:var(--ok)}
 .ev{color:var(--mut);font-size:12px;margin:2px 0}.why{color:var(--warn);font-size:12px;margin-top:4px}
+.hint{display:flex;align-items:center;gap:4px;color:var(--mut);font-size:11px;margin-top:2px}.hint .chev{margin-left:auto}
+.more{border-top:1px solid var(--line);margin-top:10px;padding-top:4px}
+.kv{display:grid;grid-template-columns:auto 1fr;gap:3px 12px;font-size:13px}.kv span{color:var(--mut)}.kv b{font-weight:600;text-align:right}
+.chk{list-style:none;padding:0;margin:0;font-size:13px}.chk li{padding:2px 0 2px 22px;position:relative}
+.chk li:before{position:absolute;left:0;font-weight:800}.chk .y:before{content:"\\2713";color:var(--ok)}.chk .n:before{content:"\\2717";color:var(--bad)}
+ol.st{margin:0;padding-left:20px;font-size:13px}ol.st li{margin-bottom:4px}
+svg.ch{width:100%;height:auto;display:block;background:#0f151d;border-radius:8px}
+svg .up{stroke:var(--ok);fill:var(--ok)}svg .dn{stroke:var(--bad);fill:var(--bad)}svg line{stroke-width:1}
+svg .e20{fill:none;stroke:var(--acc);stroke-width:1;opacity:.8}svg .e50{fill:none;stroke:#94a3b8;stroke-width:1;opacity:.7}
+svg .lv{stroke-dasharray:4 3;stroke-width:1.2}svg .le{stroke:var(--acc)}svg .ls{stroke:var(--bad)}svg .lt{stroke:var(--ok)}svg .lw{stroke:var(--warn)}
+svg text{font-size:9.5px;font-weight:700;stroke:none}svg text.le{fill:var(--acc)}svg text.ls{fill:var(--bad)}svg text.lt{fill:var(--ok)}svg text.lw{fill:var(--warn)}
 table{width:100%;border-collapse:collapse;font-size:12px}td,th{padding:5px 6px;border-bottom:1px solid var(--line);text-align:right;color:var(--mut)}th:first-child,td:first-child{text-align:left;color:var(--tx)}
+td.l{text-align:left;color:var(--mut)}
 .note{color:var(--mut);font-size:12px}.empty{background:var(--card);border:1px dashed var(--line);border-radius:12px;padding:16px;color:var(--mut)}
 .rules{color:var(--mut);font-size:12.5px;padding-left:18px}.rules li{margin-bottom:5px}
+a{color:var(--acc)}
 """
+
+KIND_DOC = {
+    "PULLBACK": "4H uptrend (20EMA above a rising 50EMA) with an earlier impulse (RSI >= 62), then an orderly dip of 1-4 ATR into the "
+                "20EMA zone that holds the 50EMA, on drying volume, with RSI cooled to 48 or lower. Trigger: a bullish 4H bar closing above "
+                "the prior bar's high and the 20EMA. Stop: lowest low of the last 6 bars minus 0.25 ATR.",
+    "BREAKOUT": "A tight 30-bar 4H base (no taller than {base_atr:g} ATR) under its highs on drying volume, price above a rising 50EMA. "
+                "Trigger: a 4H close above the base high on at least 1.3x average volume. Stop: lowest low of the last 10 bars minus 0.25 ATR.",
+    "RECLAIM": "A 4H support (the {sup_bars}-bar low, touched at least twice) is swept by {sweep_min:g}-{sweep_max:g} ATR, then a 4H bar closes back above it within "
+               "3 bars. Trigger: a bullish 4H close above the reclaim bar's high. Stop: the sweep low minus 0.2 ATR. Deeper than "
+               "{sweep_max:g} ATR counts as a real breakdown. Needs a rising 4H 50EMA.",
+}
+
+
+def kv(pairs):
+    return '<div class="kv">' + "".join(f"<span>{esc(str(k))}</span><b>{esc(str(v))}</b>" for k, v in pairs) + "</div>"
+
+
+def checks(items):
+    return '<ul class="chk">' + "".join(f'<li class="{"y" if ok else "n"}">{esc(t)}</li>' for t, ok in items) + "</ul>"
+
+
+def chart_svg(b, lines, W=360, H=176):
+    """Last N 4H candles, 20/50EMA and horizontal levels. Pure SVG, no libraries."""
+    n = len(b["c"])
+    if n < 5: return ""
+    PL, PR, PT, PB = 4, 82, 8, 8
+    xs = (W - PL - PR) / n
+    lines = [(lab, v, cls) for lab, v, cls in lines if v is not None and v == v]
+    vals = list(b["l"]) + list(b["h"]) + [v for _, v, _ in lines]
+    lo, hi = min(vals), max(vals); pad = (hi - lo) * .04 or 1.0; lo -= pad; hi += pad
+    y = lambda v: PT + (hi - v) / (hi - lo) * (H - PT - PB)
+    out = []
+    for i in range(n):
+        x = PL + (i + .5) * xs; cl = "up" if b["c"][i] >= b["o"][i] else "dn"
+        top, bot = y(max(b["o"][i], b["c"][i])), y(min(b["o"][i], b["c"][i]))
+        out.append(f'<line class="{cl}" x1="{x:.1f}" x2="{x:.1f}" y1="{y(b["h"][i]):.1f}" y2="{y(b["l"][i]):.1f}"/>'
+                   f'<rect class="{cl}" x="{x - xs * .32:.1f}" y="{top:.1f}" width="{xs * .64:.1f}" height="{max(bot - top, 1):.1f}"/>')
+    for key in ("e50", "e20"):
+        pts = " ".join(f"{PL + (i + .5) * xs:.1f},{y(v):.1f}" for i, v in enumerate(b[key]))
+        out.append(f'<polyline class="{key}" points="{pts}"/>')
+    last_y = -99.0
+    for yy, lab, v, cls in sorted(((y(v), lab, v, cls) for lab, v, cls in lines), key=lambda t: t[0]):
+        out.append(f'<line class="lv {cls}" x1="{PL}" x2="{W - PR}" y1="{yy:.1f}" y2="{yy:.1f}"/>')
+        ty = max(yy, last_y + 11); last_y = ty
+        out.append(f'<text class="{cls}" x="{W - PR + 4}" y="{ty + 3:.1f}">{esc(lab)} {v:.2f}</text>')
+    return (f'<svg class="ch" viewBox="0 0 {W} {H}" role="img" aria-label="Last {n} four-hour bars with the trade levels">'
+            + "".join(out) + "</svg>"
+            f'<div class="ev">Last {n} 4H bars. Blue line: 4H 20EMA. Grey line: 4H 50EMA. Dashed lines: the levels of this idea.</div>')
+
+
+def sec(title, body, count=None, open_=False):
+    cnt = f'<span class="cnt">{count}</span>' if count is not None else ""
+    return (f'<details class="sec"{" open" if open_ else ""}><summary><h2>{esc(title)}</h2>{cnt}<span class="chev"></span></summary>'
+            f'<div class="sec-body">{body}</div></details>')
 
 
 def idea_card(x):
     col = "var(--ok)" if x["actionable"] else "var(--mut)"
     st = x["stats"]
-    stat = (f"History: {st['n']} signals, avg {st['avg']:+.2f}R, target hit {st['hit']:.0f}% / stopped {st['loss']:.0f}% "
-            f"(baseline {st['base']:+.2f}R)" if st else "History: none")
+    stat = (f"{st['n']} past signals, avg {st['avg']:+.2f}R, target hit {st['hit']:.0f}% / stopped {st['loss']:.0f}% "
+            f"(same-context baseline {st['base']:+.2f}R)" if st else "none")
     why = f'<div class="why">Not actionable: {esc("; ".join(x["reasons"]))}</div>' if x["reasons"] else ""
     room = "open air" if x["room"] >= 99 else f'{x["room"]:.1f}R to prior high'
-    if x["state"].startswith("SWEPT"):            # nothing to buy yet: show only the level to win back and the sweep low
-        return (f'<div class="card dim" style="--c:var(--warn)"><div class="hd"><span class="tk">{esc(x["ticker"])}</span>'
-                f'<span class="pill">{x["kind"]}</span><span class="pill">SWEPT</span></div>'
-                f'<div class="g"><div class="e"><small>Support to win back (4H close)</small><b>{x["level"]:.2f}</b></div>'
-                f'<div class="s"><small>Sweep low - buffer</small><b>{x["stop"]:.2f}</b></div>'
-                f'<div><small>Last 4H close</small><b>{x["px4"]:.2f}</b></div></div>'
-                f'<div class="why">Not actionable: price is still under support. If a 4H bar closes back above it, '
-                f'this becomes a READY idea (buy-stop above that bar\'s high).</div></div>')
-    return (f'<div class="card {"" if x["actionable"] else "dim"}" style="--c:{col}"><div class="hd"><span class="tk">{esc(x["ticker"])}</span>'
-            f'<span class="pill">{x["kind"]}</span><span class="pill">{esc(x["state"])}</span><span class="pill g">grade {x["grade"]}</span></div>'
-            f'<div class="g"><div class="e"><small>Entry / trigger</small><b>{x["level"]:.2f}</b></div>'
-            f'<div class="s"><small>Stop</small><b>{x["stop"]:.2f}</b></div>'
-            f'<div class="t"><small>T1 1.5R</small><b>{x["t1"]:.2f}</b></div>'
-            f'<div><small>T2 3R</small><b>{x["t2"]:.2f}</b></div>'
-            f'<div><small>Risk / share</small><b>{x["risk"]:.2f}</b></div>'
-            f'<div><small>Do not chase above</small><b>{x["chase"]:.2f}</b></div></div>'
-            f'<div class="ev">Last 4H {x["px4"]:.2f} &middot; last 1H {x["px1"]:.2f} &middot; {room}</div>'
-            f'<div class="ev">{" &nbsp; ".join(esc(e) for e in x["evidence"])}</div>'
-            f'<div class="ev">{esc(stat)}</div>{why}</div>')
+    swept = x["state"].startswith("SWEPT")
+    if swept:
+        lines = [("support", x["level"], "lw"), ("sweep stop", x["stop"], "ls")]
+        top = (f'<div class="hd"><span class="tk">{esc(x["ticker"])}</span><span class="pill">{x["kind"]}</span><span class="pill">SWEPT</span></div>'
+               f'<div class="g"><div class="e"><small>Support to win back (4H close)</small><b>{x["level"]:.2f}</b></div>'
+               f'<div class="s"><small>Sweep low - buffer</small><b>{x["stop"]:.2f}</b></div>'
+               f'<div><small>Last 4H close</small><b>{x["px4"]:.2f}</b></div></div>')
+        col = "var(--warn)"
+    else:
+        lines = [("entry", x["level"], "le"), ("stop", x["stop"], "ls"), ("T1", x["t1"], "lt")] + ([("support", x["sup"], "lw")] if x.get("sup") else [])
+        top = (f'<div class="hd"><span class="tk">{esc(x["ticker"])}</span><span class="pill">{x["kind"]}</span>'
+               f'<span class="pill">{esc(x["state"])}</span><span class="pill g">grade {x["grade"]}</span></div>'
+               f'<div class="g"><div class="e"><small>Entry / trigger</small><b>{x["level"]:.2f}</b></div>'
+               f'<div class="s"><small>Stop</small><b>{x["stop"]:.2f}</b></div>'
+               f'<div class="t"><small>T1 1.5R</small><b>{x["t1"]:.2f}</b></div>'
+               f'<div><small>T2 3R</small><b>{x["t2"]:.2f}</b></div>'
+               f'<div><small>Risk / share</small><b>{x["risk"]:.2f}</b></div>'
+               f'<div><small>Do not chase above</small><b>{x["chase"]:.2f}</b></div></div>'
+               f'<div class="ev">Last 4H {x["px4"]:.2f} &middot; last 1H {x["px1"]:.2f} &middot; {room}</div>')
+    ev = [(e[2:], e.startswith("+")) for e in x["evidence"]]
+    more = (chart_svg(x["bars"], lines) if x.get("bars") else "")
+    more += "<h4>What to do</h4><ol class=\"st\">" + "".join(f"<li>{esc(s)}</li>" for s in x["steps"]) + "</ol>"
+    more += "<h4>Context checks (daily and weekly)</h4>" + checks(x["ctx_checks"])
+    more += "<h4>Grade points</h4>" + checks(ev)
+    more += "<h4>Numbers</h4>" + kv(x["facts"] + x["snap"])
+    more += f'<h4>History of this setup</h4><div class="ev">{esc(stat)}</div>{why}'
+    return (f'<div class="card {"" if x["actionable"] else "dim"}" style="--c:{col}"><details><summary>{top}'
+            f'<div class="hint">Tap for chart, steps and checks<span class="chev"></span></div></summary>'
+            f'<div class="more">{more}</div></details></div>')
 
 
 def manage_card(m):
     col = "var(--bad)" if m["action"].startswith("EXIT") else "var(--ok)" if m["R"] >= 1 else "var(--acc)"
     notes = f'<div class="why">{esc("; ".join(m["notes"]))}</div>' if m["notes"] else ""
-    return (f'<div class="card" style="--c:{col}"><div class="hd"><span class="tk">{esc(m["ticker"])}</span>'
-            f'<span class="pill">{m["R"]:+.2f}R</span></div><div class="ev" style="font-size:14px;color:var(--tx);margin:6px 0">{esc(m["action"])}</div>'
-            f'<div class="g"><div><small>Last</small><b>{m["px"]:.2f}</b></div><div class="s"><small>Stop</small><b>{m["stop"]:.2f}</b></div>'
-            f'<div class="e"><small>Trail idea</small><b>{m["trail"]:.2f}</b></div>'
-            f'<div><small>Entry</small><b>{m["entry"]:.2f}</b></div><div class="t"><small>T1 1.5R</small><b>{m["t1"]:.2f}</b></div>'
-            f'<div><small>T2 3R</small><b>{m["t2"]:.2f}</b></div></div>{notes}</div>')
+    lines = [("entry", m["entry"], "le"), ("stop", m["stop"], "ls"), ("T1", m["t1"], "lt"), ("trail", m["trail"], "lw")]
+    top = (f'<div class="hd"><span class="tk">{esc(m["ticker"])}</span><span class="pill">{m["R"]:+.2f}R</span></div>'
+           f'<div class="ev" style="font-size:14px;color:var(--tx);margin:6px 0">{esc(m["action"])}</div>'
+           f'<div class="g"><div><small>Last</small><b>{m["px"]:.2f}</b></div><div class="s"><small>Stop</small><b>{m["stop"]:.2f}</b></div>'
+           f'<div class="e"><small>Trail idea</small><b>{m["trail"]:.2f}</b></div></div>{notes}')
+    more = (chart_svg(m["bars"], lines) if m.get("bars") else "")
+    more += ("<h4>Levels</h4>" + kv([("Entry", f'{m["entry"]:.2f}'), ("T1 1.5R", f'{m["t1"]:.2f}'), ("T2 3R", f'{m["t2"]:.2f}')])
+             + "<h4>Numbers</h4>" + kv(m.get("facts", []))
+             + '<div class="ev" style="margin-top:6px">Trail idea = the highest of: your stop, 4H 20EMA - 0.25 ATR, and the last 6 lows - 0.1 ATR, counting only levels under the current price.</div>')
+    return (f'<div class="card" style="--c:{col}"><details><summary>{top}'
+            f'<div class="hint">Tap for chart and numbers<span class="chev"></span></div></summary><div class="more">{more}</div></details></div>')
 
 
-def render_html(gate, ideas, mgmt, calib, asof, rej, scanned):
+def valid_why(s):
+    mn = s.get("min_n", 30)
+    return [(f"Enough history: {s['n']} signals (needs {mn})", s["n"] >= mn),
+            (f"Positive average: {s['avg']:+.2f}R", s["avg"] > 0),
+            (f"Beats the same-context baseline: {s['avg']:+.2f}R vs {s['base']:+.2f}R", s["avg"] > s["base"])]
+
+
+def render_html(gate, ideas, mgmt, calib, asof, rej, scanned, a=None):
     col = "#22c55e" if gate["open"] else "#ef4444"
     head = {"GO": "GATE OPEN", "SELECTIVE": "GATE OPEN (selective)", "CAUTIOUS": "GATE OPEN (cautious)",
             "GATE OFF": "GATE OFF"}.get(gate["verdict"], "GATE CLOSED")
+    rej_list = rej if isinstance(rej, list) else []
+    n_rej = len(rej_list) if isinstance(rej, list) else int(rej or 0)
     act = [x for x in ideas if x["actionable"]]; watch = [x for x in ideas if not x["actionable"]]
-    sec = ""
-    if mgmt: sec += "<h2>Manage open positions</h2>" + "".join(manage_card(m) for m in mgmt)
-    sec += "<h2>Actionable ideas</h2>" + ("".join(idea_card(x) for x in act) or
-        '<div class="empty">None right now. No setup passed the gate, the context checks and the history check together.</div>')
-    if watch: sec += "<h2>Watch only (not actionable)</h2>" + "".join(idea_card(x) for x in watch)
+    par = dict(base_atr=getattr(a, "base_atr", 5.0), sup_bars=getattr(a, "sup_bars", 30),
+               sweep_min=getattr(a, "sweep_min", .2), sweep_max=getattr(a, "sweep_max", 1.0))
+
+    gpairs = [("Verdict", gate["verdict"]), ("Source", gate["note"])]
+    if gate.get("vix"): gpairs.append(("VIX", gate["vix"]))
+    if gate.get("regime"): gpairs.append(("VIX regime", gate["regime"]))
+    gdoc = ("GO, SELECTIVE and CAUTIOUS keep the gate open. NO-GO, a missing log or a log older than 3 days closes it: ideas are then listed as watch only. "
+            "CAUTIOUS (elevated but falling VIX) additionally limits actionable ideas to grade A.")
+    gate_html = (f'<details class="banner" style="--c:{col}"><summary><div class="bt"><b>{head}</b><span class="s2">{esc(gate["verdict"])} &middot; {esc(gate["note"])}'
+                 f'{" &middot; VIX " + esc(str(gate["vix"])) if gate.get("vix") else ""}{" &middot; " + esc(str(gate["regime"])) if gate.get("regime") else ""}</span></div>'
+                 f'<span class="chev"></span></summary><div class="more">{kv(gpairs)}<div class="note" style="margin-top:8px">{esc(gdoc)}</div>'
+                 f'<div class="note" style="margin-top:8px">Mood scanner pages: <a href="index.html">dashboard</a> &middot; <a href="plan.html">trade plan</a> &middot; '
+                 f'<a href="gate_review.html">gate review</a></div></div></details>')
+
+    sections = ""
+    if mgmt: sections += sec("Manage open positions", "".join(manage_card(m) for m in mgmt), len(mgmt), True)
+    sections += sec("Actionable ideas", "".join(idea_card(x) for x in act) or
+                    '<div class="empty">None right now. No setup passed the gate, the context checks and the history check together. '
+                    'Open the other sections to see what was close.</div>', len(act), True)
+    if watch: sections += sec("Watch only (not actionable)", "".join(idea_card(x) for x in watch), len(watch), False)
+
+    if rej_list:
+        rows = "".join(f"<tr><td>{esc(t)}</td><td class='l'>{esc(k)}</td><td class='l'>{esc(w)}</td></tr>" for t, k, w in rej_list[:80])
+        more = f'<div class="note" style="margin-top:6px">Showing the first 80 of {len(rej_list)}.</div>' if len(rej_list) > 80 else ""
+        sections += sec("Rejected setups (and why)", f'<div class="note" style="margin-bottom:8px">The pattern fired on the latest 4H bar but a rule removed it.</div>'
+                        f'<table><tr><th>Stock</th><th style="text-align:left">Setup</th><th style="text-align:left">Reason</th></tr>{rows}</table>{more}', len(rej_list), False)
+
     tb = "".join(f"<tr><td>{k}</td><td>{s['n']}</td><td>{s['avg']:+.2f}</td><td>{s['hit']:.0f}%</td><td>{s['loss']:.0f}%</td>"
                  f"<td>{s['base']:+.2f}</td><td>{'yes' if s['valid'] else 'no'}</td></tr>" for k, s in calib.items())
+    per = ""
+    for k, s in calib.items():
+        nums = kv([("Signals replayed", s["n"]), ("Average result", "%+.2fR" % s["avg"]), ("Hit the 2R target", "%.0f%%" % s["hit"]),
+                   ("Stopped out", "%.0f%%" % s["loss"]), ("Baseline (any bar, same context)", "%+.2fR on %d bars" % (s["base"], s.get("base_n", 0)))])
+        rule = esc(KIND_DOC.get(k, "").format(**par))
+        okc = "var(--ok)" if s["valid"] else "var(--mut)"
+        lab = "VALID" if s["valid"] else "NOT VALID"
+        per += (f'<details class="card" style="--c:{okc}"><summary><div class="hd"><span class="tk" style="font-size:17px">{k}</span>'
+                f'<span class="pill">{lab}</span><span class="chev" style="margin-left:auto"></span></div></summary>'
+                f'<div class="more"><h4>Rule</h4><div class="ev">{rule}</div>'
+                f'<h4>Why {lab.lower()}</h4>{checks(valid_why(s))}<h4>Numbers</h4>{nums}</div></details>')
+    sections += sec("Self-check of the rules", f'<table><tr><th>Setup</th><th>Signals</th><th>Avg R</th><th>Hit 2R</th><th>Stopped</th><th>Baseline R</th><th>Valid</th></tr>{tb}</table>'
+                    f'<div class="note" style="margin:6px 0 12px">Replay on the scanned stocks, 1 year of 4H bars. Entry at the signal close, structural stop, 2R target, 20 bars. '
+                    f'Valid = enough signals, positive average R and better than the baseline. In-sample on a hand-picked list, so it flatters: '
+                    f'a filter that can only remove ideas, not proof. Tap a setup for its rule and why it passed or failed.</div>{per}', None, False)
+
     rules = ("<li>Entry only on the trigger (buy-stop above it) and never above the 'do not chase' level.</li>"
              "<li>Stop under the structure shown. If it breaks, the idea is wrong: exit.</li>"
              "<li>T1 1.5R: consider a partial and a stop at breakeven. T2 3R: trail the rest under the 4H 20EMA or the latest 4H higher low.</li>"
              "<li>Exit warnings: a 4H close below the 50EMA, a daily close below the 20EMA, a failed breakout back into its base, "
              "or (RECLAIM) a 4H close back under the support that was reclaimed.</li>"
              "<li>SWEPT cards are never actionable: they only tell you a support was undercut. Wait for the close back above it.</li>")
+    sections += sec("How to use", f'<ul class="rules">{rules}</ul>', None, False)
     return (f'<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
             f'<meta name="theme-color" content="#0b0f14"><title>Swing Ideas</title><style>{CSS}</style></head><body>'
             f'<div class="top"><span>Swing ideas &middot; data to {asof}</span><span>generated {dt.datetime.now():%Y-%m-%d %H:%M}</span></div>'
-            f'<div class="banner" style="--c:{col}"><b>{head}</b><span>{esc(gate["verdict"])} &middot; {esc(gate["note"])}'
-            f'{" &middot; VIX " + esc(str(gate["vix"])) if gate.get("vix") else ""}{" &middot; " + esc(str(gate["regime"])) if gate.get("regime") else ""}</span></div>'
+            f'{gate_html}'
             f'<div class="note" style="margin:8px 2px">{scanned} stocks scanned &middot; {len(act)} actionable &middot; {len(watch)} watch &middot; '
-            f'{rej} setups rejected by the context, risk or room checks.</div>{sec}'
-            f'<h2>Self-check of the rules (replay on the scanned stocks, 1 year of 4H bars)</h2>'
-            f'<table><tr><th>Setup</th><th>Signals</th><th>Avg R</th><th>Hit 2R</th><th>Stopped</th><th>Baseline R</th><th>Valid</th></tr>{tb}</table>'
-            f'<div class="note" style="margin-top:6px">Valid = enough signals, positive average R and better than the same-context baseline. '
-            f'In-sample on a hand-picked list, so it flatters; treat it as a filter that can only remove ideas, not as proof.</div>'
-            f'<h2>How to use</h2><ul class="rules">{rules}</ul>'
-            f'<p class="note">Manual-entry assistant: no broker connection, no position sizing. Not financial advice.</p></body></html>')
+            f'{n_rej} setups rejected by the context, risk or room checks.</div>'
+            f'<div class="tools"><button onclick="setAll(true)">Open all</button><button onclick="setAll(false)">Close all</button></div>{sections}'
+            f'<p class="note" style="margin-top:22px">Manual-entry assistant: no broker connection, no position sizing. Not financial advice.</p>'
+            f'<script>function setAll(o){{document.querySelectorAll("details").forEach(function(d){{d.open=o}})}}</script></body></html>')
 
 
 def out_path(p):
@@ -563,7 +747,7 @@ def main():
         print(f"  {k:<9} signals {s['n']:>4}  avg {s['avg']:+.2f}R  hit2R {s['hit']:.0f}%  stopped {s['loss']:.0f}%  "
               f"baseline {s['base']:+.2f}R  -> {'VALID' if s['valid'] else 'not valid'}")
 
-    ideas, rej = [], 0
+    ideas, rej = [], []
     for t in universe:
         if t not in frames: continue
         h1, h4, d, dctx, wctx = frames[t]
@@ -583,7 +767,7 @@ def main():
     if a.html != "off":
         p = out_path(a.html)
         open(p, "w", encoding="utf-8").write(render_html(gate, ideas, mgmt, calib, str(daily["QQQ"].index[-1].date()), rej,
-                                                          len([t for t in universe if t in frames])))
+                                                          len([t for t in universe if t in frames]), a))
         print(f"\nPage saved: {p}")
 
 
